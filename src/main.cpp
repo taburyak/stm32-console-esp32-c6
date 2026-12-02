@@ -143,6 +143,21 @@ static uint16_t  s_spd_link_x10   = 0;
 
 static bool      s_game_hud_mode       = false;
 static bool      s_game_hud_persistent = false;
+
+/* Internet Radio HTTP -> USART6 streamer (stop-and-wait CRC-16 + ACK/NAK retransmit) */
+static bool       s_radio_active       = false;
+static bool       s_radio_flow_pause   = false;
+static bool       s_radio_start_req    = false;
+static bool       s_radio_in_flight    = false;
+static bool       s_radio_nak          = false;
+static uint8_t    s_radio_seq          = 0;
+static char       s_radio_frame[600];
+static String     s_radio_url          = "";
+static WiFiClient s_radio_client;
+static HTTPClient s_radio_http;
+static uint32_t   s_radio_last_rx      = 0;
+static uint32_t   s_radio_last_tx      = 0;
+static uint32_t   s_radio_sent_ms      = 0;
 static bool      s_game_led_ovr        = false;
 static char      s_game_lines[6][52]   = {{0}};
 static bool      s_screensaver_mode = false;
@@ -698,6 +713,158 @@ static void send_weather_to_stm32(void)
     s_last_wth_send = millis();
 }
 
+static uint16_t radio_crc16(const uint8_t *data, size_t len)
+{
+    uint16_t crc = 0xFFFFU;
+    for (size_t i = 0; i < len; i++)
+    {
+        crc ^= (uint16_t)((uint16_t)data[i] << 8);
+        for (uint8_t b = 0; b < 8U; b++)
+        {
+            crc = ((crc & 0x8000U) != 0U) ? (uint16_t)((crc << 1) ^ 0x1021U) : (uint16_t)(crc << 1);
+        }
+    }
+    return crc;
+}
+
+static void radio_stop_stream(bool notify_err, const char *err_msg)
+{
+    s_radio_http.end();
+    s_radio_client.stop();
+    s_radio_active     = false;
+    s_radio_flow_pause = false;
+    s_radio_in_flight  = false;
+    s_radio_nak        = false;
+    if (notify_err)
+    {
+        char msg[80];
+        snprintf(msg, sizeof(msg), "ESP32:RAD_ST,3,%s\n", (err_msg != NULL) ? err_msg : "Error");
+        stm32_uart_send(msg);
+        s_uart_tx_cnt++;
+    }
+}
+
+static void radio_connect_now(void)
+{
+    radio_stop_stream(false, NULL);
+    if (WiFi.status() != WL_CONNECTED)
+    {
+        radio_stop_stream(true, "Wi-Fi offline");
+        return;
+    }
+    stm32_uart_send("ESP32:RAD_ST,1,Connecting...\n");
+    s_uart_tx_cnt++;
+
+    s_radio_http.setReuse(false);
+    s_radio_http.setTimeout(5000);
+    s_radio_http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+    s_radio_http.setUserAgent("WinampMPEG/5.0");
+
+    if (!s_radio_http.begin(s_radio_client, s_radio_url))
+    {
+        radio_stop_stream(true, "Bad URL");
+        return;
+    }
+    int code = s_radio_http.GET();
+    if (code != HTTP_CODE_OK)
+    {
+        char err[32];
+        snprintf(err, sizeof(err), "HTTP %d", code);
+        radio_stop_stream(true, err);
+        return;
+    }
+
+    s_radio_active     = true;
+    s_radio_flow_pause = false;
+    s_radio_in_flight  = false;
+    s_radio_nak        = false;
+    s_radio_seq        = 0;
+    s_radio_last_rx    = millis();
+    s_radio_last_tx    = 0;
+    stm32_uart_send("ESP32:RAD_ST,2,Live stream\n");
+    s_uart_tx_cnt++;
+    Serial.printf("[RADIO] Connected: %s\r\n", s_radio_url.c_str());
+}
+
+static void radio_poll_stream(void)
+{
+    if (!s_radio_active)
+    {
+        return;
+    }
+    WiFiClient *stream = s_radio_http.getStreamPtr();
+    if (stream == NULL)
+    {
+        radio_stop_stream(true, "No stream");
+        return;
+    }
+    if (s_radio_in_flight)
+    {
+        if (s_radio_nak || (millis() - s_radio_sent_ms) >= 35U)
+        {
+            s_radio_nak     = false;
+            s_radio_sent_ms = millis();
+            stm32_uart_send(s_radio_frame);
+            s_uart_tx_cnt++;
+        }
+        return;
+    }
+    if (s_radio_flow_pause)
+    {
+        if (!stream->connected() && stream->available() == 0)
+        {
+            radio_stop_stream(true, "Disconnected");
+        }
+        return;
+    }
+    uint32_t since_tx = millis() - s_radio_last_tx;
+    int avail = stream->available();
+    if (avail > 0 && (avail >= 384 || since_tx >= 20U))
+    {
+        uint8_t raw[384];
+        size_t to_read = (avail > (int)sizeof(raw)) ? sizeof(raw) : (size_t)avail;
+        int got = stream->readBytes(raw, to_read);
+        if (got > 0)
+        {
+            s_radio_last_rx = millis();
+            s_radio_last_tx = millis();
+            uint16_t crc = radio_crc16(raw, (size_t)got);
+            static const char b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            int hdr = snprintf(s_radio_frame, sizeof(s_radio_frame), "ESP32:RAD_B64,%02X,%04X,",
+                               (unsigned int)s_radio_seq, (unsigned int)crc);
+            size_t out = (size_t)hdr;
+            int i = 0;
+            while (i < got)
+            {
+                int rem = got - i;
+                uint32_t a = raw[i++];
+                uint32_t b = (rem > 1) ? raw[i++] : 0U;
+                uint32_t c = (rem > 2) ? raw[i++] : 0U;
+                uint32_t tri = (a << 16) | (b << 8) | c;
+                s_radio_frame[out++] = b64[(tri >> 18) & 0x3FU];
+                s_radio_frame[out++] = b64[(tri >> 12) & 0x3FU];
+                s_radio_frame[out++] = (rem > 1) ? b64[(tri >> 6) & 0x3FU] : '=';
+                s_radio_frame[out++] = (rem > 2) ? b64[tri & 0x3FU] : '=';
+            }
+            s_radio_frame[out++] = '\n';
+            s_radio_frame[out]   = '\0';
+            s_radio_in_flight    = true;
+            s_radio_nak          = false;
+            s_radio_sent_ms      = millis();
+            stm32_uart_send(s_radio_frame);
+            s_uart_tx_cnt++;
+        }
+    }
+    else if (!stream->connected())
+    {
+        radio_stop_stream(true, "Stream closed");
+    }
+    else if ((millis() - s_radio_last_rx) > 8000U)
+    {
+        radio_stop_stream(true, "Stream timeout");
+    }
+}
+
 static void fetch_weather_now(void)
 {
     if (WiFi.status() != WL_CONNECTED) return;
@@ -1068,6 +1235,58 @@ static void handle_stm32_packet(const char *pkt)
             analogWrite(LCD_PIN_BL, 255);
             draw_static_ui();
         }
+        return;
+    }
+
+    if ((p_cmd = strstr(pkt, "RAD_START,")) != NULL)
+    {
+        s_last_stm32_rx = millis();
+        s_uart_rx_cnt++;
+        String url = String(p_cmd + 10);
+        url.trim();
+        if (url.length() > 0)
+        {
+            s_radio_url       = url;
+            s_radio_start_req = true;
+        }
+        return;
+    }
+    if (strstr(pkt, "RAD_STOP") != NULL)
+    {
+        s_last_stm32_rx   = millis();
+        s_uart_rx_cnt++;
+        s_radio_start_req = false;
+        radio_stop_stream(false, NULL);
+        return;
+    }
+    if ((p_cmd = strstr(pkt, "RAD_ACK,")) != NULL)
+    {
+        s_last_stm32_rx = millis();
+        s_uart_rx_cnt++;
+        uint8_t ack_seq = (uint8_t)strtoul(p_cmd + 8, NULL, 16);
+        if (s_radio_in_flight && ack_seq == s_radio_seq)
+        {
+            s_radio_in_flight = false;
+            s_radio_nak       = false;
+            s_radio_seq++;
+        }
+        return;
+    }
+    if (strstr(pkt, "RAD_NAK") != NULL)
+    {
+        s_last_stm32_rx = millis();
+        s_uart_rx_cnt++;
+        if (s_radio_in_flight)
+        {
+            s_radio_nak = true;
+        }
+        return;
+    }
+    if ((p_cmd = strstr(pkt, "RAD_FLOW,")) != NULL)
+    {
+        s_last_stm32_rx    = millis();
+        s_uart_rx_cnt++;
+        s_radio_flow_pause = (atoi(p_cmd + 9) != 0);
         return;
     }
 
@@ -1981,6 +2200,13 @@ void loop()
     poll_stm32_uart();
     s_web.handleClient();
 
+    if (s_radio_start_req)
+    {
+        s_radio_start_req = false;
+        radio_connect_now();
+    }
+    radio_poll_stream();
+
     if (s_spd_req_now)
     {
         s_spd_req_now = false;
@@ -2048,8 +2274,8 @@ void loop()
         }
     }
 
-    /* Weather Synchronization (fetch on connect/request or every 15 min; push to STM32 every 10 s) */
-    if (WiFi.status() == WL_CONNECTED)
+    /* Weather Synchronization (skip blocking HTTP fetch while live radio is streaming) */
+    if (WiFi.status() == WL_CONNECTED && !s_radio_active)
     {
         if (s_wth_req_now || !s_wth_valid || (millis() - s_last_wth_fetch >= 900000UL))
         {
