@@ -88,6 +88,7 @@ button:hover,select:hover,.btn-label:hover{border-color:var(--accent);background
     <div class="tele-item">Outdoor: <b id="tOut">--</b></div>
     <div class="tele-item">STM32 Heap: <b id="tHeap">--</b></div>
     <button class="btn-amber" onclick="captureScreen()" title="Capture live 320x240 display to SD:/screenshots and preview">📸 Capture Screen</button>
+    <button id="btnAudToggle" onclick="toggleAudio()" title="Music Player & Internet Radio Remote">🎵 Audio</button>
     <button id="btnPadToggle" onclick="toggleGamepad()" title="Toggle Virtual Web Gamepad">🎮 Gamepad</button>
     <button id="btnOtaToggle" onclick="toggleOta()" title="Wireless OTA Firmware Update for ESP32-C6 & STM32F407">⚡ OTA</button>
     <div class="tele-item">Theme:
@@ -190,6 +191,33 @@ button:hover,select:hover,.btn-label:hover{border-color:var(--accent);background
         <button class="pad-btn" onclick="captureScreen()">📸 Shot</button>
       </div>
     </div>
+    <div id="audioBox" class="ota-box">
+      <div class="ota-row">
+        <div style="display:flex;align-items:center;gap:8px;min-width:180px">
+          <span id="audBadge" class="badge b-off">IDLE</span>
+          <b id="audTitle" style="color:var(--accent);font-size:0.86rem">Nothing playing</b>
+        </div>
+        <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
+          <button onclick="audioCtl('PREV')" title="Previous">⏮</button>
+          <button class="btn-green" onclick="audioCtl('PLAY')" title="Play / Pause">⏯</button>
+          <button onclick="audioCtl('NEXT')" title="Next">⏭</button>
+          <button class="btn-red" onclick="audioCtl('STOP')" title="Stop">⏹</button>
+          <button id="btnAudMute" onclick="audioCtl('MUTE')" title="Mute / Unmute">🔊</button>
+          <input type="range" id="audVol" min="0" max="100" step="5" value="70" style="width:96px;accent-color:var(--accent)" oninput="onVolInput(this.value)" onchange="audioCtl('VOL', this.value)">
+          <span id="audVolLbl" style="font-size:0.78rem;min-width:34px">70%</span>
+        </div>
+      </div>
+      <div class="ota-row">
+        <div style="display:flex;align-items:center;gap:8px;flex:1;min-width:200px">
+          <b style="color:var(--green);font-size:0.82rem">📻 Radio:</b>
+          <select id="radSel" style="flex:1;max-width:320px"></select>
+        </div>
+        <div style="display:flex;gap:6px;align-items:center">
+          <button class="btn-green" onclick="playSelectedRadio()">▶ Tune</button>
+          <button onclick="loadRadioStations(true)" title="Reload SD:/system/radio.cfg">🔄</button>
+        </div>
+      </div>
+    </div>
     <div id="otaBox" class="ota-box">
       <div class="ota-row">
         <div>
@@ -248,6 +276,11 @@ function isEditable(name){
 function isImage(name){
   const lower = name.toLowerCase();
   return IMG_EXTS.some(ext => lower.endsWith(ext));
+}
+
+function isAudio(name){
+  const lower = name.toLowerCase();
+  return ['.mp3','.wav','.ogg','.aac','.m4a','.wma','.mid','.midi','.flac'].some(ext => lower.endsWith(ext));
 }
 
 function isRunnable(name){
@@ -309,6 +342,7 @@ async function pollStatus(){
     }
     const sel = document.getElementById('thmSel');
     if(document.activeElement !== sel && Date.now() > themeLockUntil) sel.value = String(d.theme || 0);
+    updateAudioUi(d);
   }catch(e){}
 }
 
@@ -337,11 +371,12 @@ async function loadDir(path){
 
       const nameEl = document.createElement('div');
       nameEl.className = 'f-name ' + (item.dir ? 'f-dir' : '');
-      const icon = item.dir ? '📁 ' : (isImage(item.name) ? '🖼 ' : (isEditable(item.name) ? '📄 ' : '📦 '));
+      const icon = item.dir ? '📁 ' : (isImage(item.name) ? '🖼 ' : (isAudio(item.name) ? '🎵 ' : (isEditable(item.name) ? '📄 ' : '📦 ')));
       nameEl.innerHTML = icon + item.name;
       nameEl.onclick = () => {
         if(item.dir) loadDir(full);
         else if(isImage(item.name)) openImageInViewer(full, item.size);
+        else if(isAudio(item.name)) audioCtl('PLAY', full);
         else if(isEditable(item.name)) openFileInEditor(full);
         else downloadFile(full);
       };
@@ -353,12 +388,12 @@ async function loadDir(path){
       const acts = document.createElement('div');
       acts.className = 'f-acts';
 
-      if(!item.dir && isRunnable(item.name)){
+      if(!item.dir && (isRunnable(item.name) || isAudio(item.name))){
         const bRun = document.createElement('button');
         bRun.className = 'btn-green';
         bRun.textContent = '▶';
-        bRun.title = 'Run on Console';
-        bRun.onclick = (e) => { e.stopPropagation(); runOnConsole(full); };
+        bRun.title = isAudio(item.name) ? 'Play on Console' : 'Run on Console';
+        bRun.onclick = (e) => { e.stopPropagation(); if(isAudio(item.name)) audioCtl('PLAY', full); else runOnConsole(full); };
         acts.appendChild(bRun);
       }
       if(!item.dir){
@@ -755,6 +790,97 @@ window.addEventListener('keyup', (e) => {
     setPadBit(bit, false);
   }
 });
+
+let audioOpen = false;
+let radioLoaded = false;
+let volLockUntil = 0;
+
+function toggleAudio(){
+  audioOpen = !audioOpen;
+  document.getElementById('audioBox').style.display = audioOpen ? 'flex' : 'none';
+  document.getElementById('btnAudToggle').classList.toggle('btn-accent', audioOpen);
+  if(audioOpen && !radioLoaded) loadRadioStations(false);
+}
+
+function onVolInput(v){
+  volLockUntil = Date.now() + 1500;
+  document.getElementById('audVolLbl').textContent = v + '%';
+}
+
+function updateAudioUi(d){
+  if(typeof d.aud_state === 'undefined') return;
+  const b = document.getElementById('audBadge');
+  const t = document.getElementById('audTitle');
+  if(d.aud_state === 1){
+    b.textContent = d.aud_radio ? 'RADIO' : 'PLAYING';
+    b.className = 'badge b-on';
+    t.textContent = d.aud_title || 'Playing...';
+  } else if(d.aud_state === 2){
+    b.textContent = 'PAUSED';
+    b.className = 'badge b-off';
+    t.textContent = d.aud_title || 'Paused';
+  } else {
+    b.textContent = 'IDLE';
+    b.className = 'badge b-off';
+    t.textContent = 'Nothing playing';
+  }
+  const mb = document.getElementById('btnAudMute');
+  if(mb) mb.textContent = d.aud_mute ? '🔇' : '🔊';
+  const vs = document.getElementById('audVol');
+  if(vs && Date.now() > volLockUntil && document.activeElement !== vs){
+    vs.value = String(d.aud_vol || 0);
+    document.getElementById('audVolLbl').textContent = (d.aud_vol || 0) + '%';
+  }
+}
+
+async function audioCtl(op, arg){
+  let u = '/api/audio?op=' + encodeURIComponent(op);
+  if(arg !== undefined && arg !== null && arg !== '') u += '&arg=' + encodeURIComponent(arg);
+  try{
+    const r = await fetch(u, {method:'POST'});
+    if(r.ok){
+      setStatus('Audio: ' + op + (arg ? (' ' + arg) : ''), 'var(--green)');
+      setTimeout(pollStatus, 350);
+    } else {
+      setStatus('Audio command failed: ' + op, 'var(--red)');
+    }
+  }catch(e){ setStatus('Audio error: ' + e, 'var(--red)'); }
+}
+
+async function loadRadioStations(force){
+  if(radioLoaded && !force) return;
+  const sel = document.getElementById('radSel');
+  sel.innerHTML = '<option value="">Loading /system/radio.cfg...</option>';
+  try{
+    const r = await fetch('/api/fs/read?path=' + encodeURIComponent('/system/radio.cfg'));
+    if(!r.ok){ sel.innerHTML = '<option value="">radio.cfg not found</option>'; return; }
+    const txt = await r.text();
+    sel.innerHTML = '';
+    let cnt = 0;
+    for(const raw of txt.split(/\r?\n/)){
+      const line = raw.trim();
+      if(!line || line.startsWith('#')) continue;
+      const idx = line.indexOf('|');
+      if(idx < 1) continue;
+      const name = line.slice(0, idx).trim();
+      const url = line.slice(idx + 1).trim();
+      if(!name || !url.startsWith('http://')) continue;
+      const opt = document.createElement('option');
+      opt.value = name + '|' + url;
+      opt.textContent = name;
+      sel.appendChild(opt);
+      cnt++;
+    }
+    if(cnt === 0) sel.innerHTML = '<option value="">No stations in radio.cfg</option>';
+    radioLoaded = true;
+  }catch(e){ sel.innerHTML = '<option value="">Error loading radio.cfg</option>'; }
+}
+
+function playSelectedRadio(){
+  const v = document.getElementById('radSel').value;
+  if(!v) return;
+  audioCtl('RADIO', v);
+}
 
 let otaOpen = false;
 function toggleOta(){

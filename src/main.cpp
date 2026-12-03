@@ -158,6 +158,14 @@ static HTTPClient s_radio_http;
 static uint32_t   s_radio_last_rx      = 0;
 static uint32_t   s_radio_last_tx      = 0;
 static uint32_t   s_radio_sent_ms      = 0;
+
+/* Audio / Now-Playing telemetry from STM32 */
+static uint8_t    s_aud_state          = 0; /* 0=idle, 1=playing, 2=paused */
+static bool       s_aud_radio          = false;
+static uint8_t    s_aud_vol            = 70;
+static bool       s_aud_mute           = false;
+static char       s_aud_title[44]      = "";
+
 static bool      s_game_led_ovr        = false;
 static char      s_game_lines[6][52]   = {{0}};
 static bool      s_screensaver_mode = false;
@@ -533,8 +541,24 @@ static void render_screen_stm32_console(void)
                  (long)(s_stm32_tmcu / 10), (long)(abs(s_stm32_tmcu) % 10), ext_buf);
         lcd_draw_text(18, 52, line, COL_YELLOW, COL_CARD, 1);
 
-        snprintf(line, sizeof(line), "Theme: %-12s | 168 MHz F407  ", thm.name);
-        lcd_draw_text(18, 68, line, COL_WHITE, COL_CARD, 1);
+        if (s_aud_state != 0 && s_aud_title[0] != '\0')
+        {
+            const char *tag = (s_aud_state == 2) ? "[PAU]" : (s_aud_radio ? "[RAD]" : "[MUS]");
+            if (s_aud_mute)
+            {
+                snprintf(line, sizeof(line), "%s %-22.22s [MUTE]", tag, s_aud_title);
+            }
+            else
+            {
+                snprintf(line, sizeof(line), "%s %-22.22s %3u%%  ", tag, s_aud_title, (unsigned int)s_aud_vol);
+            }
+            lcd_draw_text(18, 68, line, s_aud_radio ? COL_GREEN : RGB888_TO_565(0xFF, 0x40, 0xFF), COL_CARD, 1);
+        }
+        else
+        {
+            snprintf(line, sizeof(line), "Theme: %-12s | 168 MHz F407  ", thm.name);
+            lcd_draw_text(18, 68, line, COL_WHITE, COL_CARD, 1);
+        }
     }
     else
     {
@@ -544,7 +568,7 @@ static void render_screen_stm32_console(void)
     }
 
     /* Bottom Card: STM32 Memory Architecture */
-    snprintf(line, sizeof(line), "RTOS Heap: %3lu / 143 KB (Min:%3lu KB)",
+    snprintf(line, sizeof(line), "RTOS Heap: %3lu /  95 KB (Min:%3lu KB)",
              (unsigned long)s_stm32_heap,
              (unsigned long)((s_stm32_min_heap > 0) ? s_stm32_min_heap : s_stm32_heap));
     lcd_draw_text(18, 98, line, COL_GREEN, COL_CARD, 1);
@@ -613,14 +637,23 @@ static void render_screen_weather_clock(void)
                  (unsigned int)(s_wth_wind_deci / 10U), (unsigned int)(s_wth_wind_deci % 10U));
         lcd_draw_text(18, 130, line, COL_WHITE, COL_CARD, 1);
 
-        snprintf(line, sizeof(line), "3-Day: T:%s%d/%s%d  Tm:%s%d/%s%d  D3:%s%d/%s%d  ",
-                 (s_wth_hi[0] < 0) ? "-" : "+", abs(s_wth_hi[0]) / 10,
-                 (s_wth_lo[0] < 0) ? "-" : "+", abs(s_wth_lo[0]) / 10,
-                 (s_wth_hi[1] < 0) ? "-" : "+", abs(s_wth_hi[1]) / 10,
-                 (s_wth_lo[1] < 0) ? "-" : "+", abs(s_wth_lo[1]) / 10,
-                 (s_wth_hi[2] < 0) ? "-" : "+", abs(s_wth_hi[2]) / 10,
-                 (s_wth_lo[2] < 0) ? "-" : "+", abs(s_wth_lo[2]) / 10);
-        lcd_draw_text(18, 146, line, COL_GRAY, COL_CARD, 1);
+        if (s_aud_state != 0 && s_aud_title[0] != '\0')
+        {
+            const char *tag = (s_aud_state == 2) ? "PAU:" : (s_aud_radio ? "RAD:" : "NOW:");
+            snprintf(line, sizeof(line), "%s %-24.24s %3u%% ", tag, s_aud_title, (unsigned int)s_aud_vol);
+            lcd_draw_text(18, 146, line, s_aud_radio ? COL_GREEN : RGB888_TO_565(0xFF, 0x40, 0xFF), COL_CARD, 1);
+        }
+        else
+        {
+            snprintf(line, sizeof(line), "3-Day: T:%s%d/%s%d  Tm:%s%d/%s%d  D3:%s%d/%s%d  ",
+                     (s_wth_hi[0] < 0) ? "-" : "+", abs(s_wth_hi[0]) / 10,
+                     (s_wth_lo[0] < 0) ? "-" : "+", abs(s_wth_lo[0]) / 10,
+                     (s_wth_hi[1] < 0) ? "-" : "+", abs(s_wth_hi[1]) / 10,
+                     (s_wth_lo[1] < 0) ? "-" : "+", abs(s_wth_lo[1]) / 10,
+                     (s_wth_hi[2] < 0) ? "-" : "+", abs(s_wth_hi[2]) / 10,
+                     (s_wth_lo[2] < 0) ? "-" : "+", abs(s_wth_lo[2]) / 10);
+            lcd_draw_text(18, 146, line, COL_GRAY, COL_CARD, 1);
+        }
     }
     else
     {
@@ -1300,6 +1333,31 @@ static void handle_stm32_packet(const char *pkt)
         s_spd_req_now = true;
         return;
     }
+    if (strstr(pkt, "STM32:AUD,") != NULL)
+    {
+        s_last_stm32_rx = millis();
+        s_uart_rx_cnt++;
+        const char *p = strstr(pkt, "ST=");
+        if (p) s_aud_state = (uint8_t)atoi(p + 3);
+        p = strstr(pkt, "RAD=");
+        if (p) s_aud_radio = (atoi(p + 4) != 0);
+        p = strstr(pkt, "VOL=");
+        if (p) s_aud_vol = (uint8_t)atoi(p + 4);
+        p = strstr(pkt, "MUTE=");
+        if (p) s_aud_mute = (atoi(p + 5) != 0);
+        p = strstr(pkt, "TITLE=");
+        if (p)
+        {
+            strncpy(s_aud_title, p + 6, sizeof(s_aud_title) - 1);
+            s_aud_title[sizeof(s_aud_title) - 1] = '\0';
+            char *eol = strchr(s_aud_title, '\r');
+            if (eol) *eol = '\0';
+            eol = strchr(s_aud_title, '\n');
+            if (eol) *eol = '\0';
+        }
+        return;
+    }
+
     if (strstr(pkt, "STM32:HB") != NULL || strstr(pkt, ":HB,") != NULL)
     {
         s_last_stm32_rx = millis();
@@ -1682,14 +1740,15 @@ static void web_setup_routes(void)
     s_web.on("/api/status", HTTP_GET, []() {
         poll_stm32_uart();
         s_stm32_online = (millis() - s_last_stm32_rx) < 5000U;
-        char json[448];
+        char json[640];
         snprintf(json, sizeof(json),
                  "{\"stm32_online\":%s,\"app\":\"%s\",\"tmcu_deci\":%ld,\"text_deci\":%ld,"
                  "\"game_hud\":%s,\"game_hud_persistent\":%s,"
                  "\"stm32_heap_kb\":%lu,\"stm32_min_heap_kb\":%lu,\"theme\":%u,"
                  "\"wifi_ssid\":\"%s\",\"wifi_ip\":\"%s\",\"wifi_rssi\":%d,"
                  "\"esp_heap_kb\":%lu,\"tx_cnt\":%lu,\"rx_cnt\":%lu,"
-                 "\"wth_valid\":%s,\"wth_city\":\"%s\",\"wth_t_deci\":%d,\"wth_fl_deci\":%d,\"wth_hum\":%u,\"wth_wind_deci\":%u}",
+                 "\"wth_valid\":%s,\"wth_city\":\"%s\",\"wth_t_deci\":%d,\"wth_fl_deci\":%d,\"wth_hum\":%u,\"wth_wind_deci\":%u,"
+                 "\"aud_state\":%u,\"aud_radio\":%s,\"aud_vol\":%u,\"aud_mute\":%s,\"aud_title\":\"%s\"}",
                  s_stm32_online ? "true" : "false",
                  s_stm32_app,
                  (long)s_stm32_tmcu, (long)s_stm32_text,
@@ -1704,7 +1763,12 @@ static void web_setup_routes(void)
                  (unsigned long)s_uart_tx_cnt, (unsigned long)s_uart_rx_cnt,
                  s_wth_valid ? "true" : "false",
                  s_wth_city, (int)s_wth_t_deci, (int)s_wth_fl_deci,
-                 (unsigned int)s_wth_hum, (unsigned int)s_wth_wind_deci);
+                 (unsigned int)s_wth_hum, (unsigned int)s_wth_wind_deci,
+                 (unsigned int)s_aud_state,
+                 s_aud_radio ? "true" : "false",
+                 (unsigned int)s_aud_vol,
+                 s_aud_mute ? "true" : "false",
+                 s_aud_title);
         s_web.send(200, "application/json", json);
     });
 
@@ -1952,6 +2016,28 @@ static void web_setup_routes(void)
         s_rpc_ack_done = false;
         s_rpc_ack_ok   = false;
         stm32_uart_send("ESP32:APP_STOP\n");
+        s_uart_tx_cnt++;
+        bool ok = rpc_wait_ack(1500U);
+        s_web.send(ok ? 200 : 500, "application/json", ok ? "{\"ok\":true}" : "{\"ok\":false}");
+    });
+
+    s_web.on("/api/audio", HTTP_POST, []() {
+        String op  = s_web.arg("op");
+        String arg = s_web.arg("arg");
+        if (op.length() == 0)
+        {
+            s_web.send(400, "application/json", "{\"ok\":false}");
+            return;
+        }
+        s_rpc_ack_done = false;
+        s_rpc_ack_ok   = false;
+        String cmd = "ESP32:AUD_CTL," + op;
+        if (arg.length() > 0)
+        {
+            cmd += "," + arg;
+        }
+        cmd += "\n";
+        stm32_uart_send(cmd.c_str());
         s_uart_tx_cnt++;
         bool ok = rpc_wait_ack(1500U);
         s_web.send(ok ? 200 : 500, "application/json", ok ? "{\"ok\":true}" : "{\"ok\":false}");
